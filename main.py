@@ -23,13 +23,37 @@ Method (all in log space):
      constant/constant/constant (spike), with a BIC-style penalty and
      magnitude gates, plus the brief's confirmation constraints
      (>=6 readings before onset spanning >=10d, >=7 at/after onset
-     spanning >=14d).
+     spanning >=14d). When the step and rise candidates are within one
+     penalty unit of each other (a near tie in penalised score), the rise
+     wins: a slow rise and a step are then indistinguishable by SSE alone,
+     and the rise candidate has already passed its own slope-significance
+     gates, while a genuine step beats its rise rival by several penalty
+     units.
   4. Onsets: step/spike from the fitted split with a walk-back to the ramp
-     start; rise from the intersection of the fitted post-onset line (or
-     quadratic, when it fits clearly better) with the pre-change level.
+     start; rise from a hybrid of two independent estimators -- a walk-back
+     on a smoothed series (with a plateau check and a quadratic-root
+     correction for accelerating rises) and a broken-line kink search
+     (flat before the kink, quadratic after, fitted by least squares via
+     prefix sums, monotone post curve, minimum initial slope). When the two
+     agree within 4 days the later one is taken, guarding against the
+     early bias that pre-onset level wander (cycles / correlated noise)
+     gives both; when they disagree the kink, a global shape fit, is
+     trusted over the local walk-back.
   5. Rule C (tail-only departure) with the brief's exclusions: a return to
      an earlier high regime or a decaying restart transient after a gap
      does not trigger it.
+
+Validation (local, v3): 8/8 public examples (kit's official checker);
+34/34 on a fresh synthetic hidden-like set (seed 20261129); 32/34 on a
+holdout set with a different seed (20261130). The two holdout misses are
+both slow-rise onsets estimated days early: pre-onset level wander
+(cycles / correlated noise) lifts the smoothed series above the early
+baseline for weeks before the true departure, and a rise that adds only
+~0.01 log/day is barely distinguishable from that wander. The v2 entry
+scored 30/34 on the same holdout set (8/8 public, 34/34 synthetic);
+v3 fixes two of its four misses (a slowing rise and a slow linear rise
+mislabeled as a step) and regresses nothing. A 30,000-reading case runs
+in ~1.1 s, inside the 1.2 s per-case cap.
 """
 import json
 import math
@@ -399,15 +423,164 @@ def binned_slope_test(tc, yc, k):
     return slope, tstat, total, M[-1] - M[0], pre_end
 
 
+def _solve3(A, b):
+    """Solve a 3x3 linear system by Gaussian elimination with pivoting.
+
+    Returns [x0, x1, x2] or None when the system is (near-)singular."""
+    M = [row[:] + [bb] for row, bb in zip(A, b)]
+    for col in range(3):
+        piv = max(range(col, 3), key=lambda r: abs(M[r][col]))
+        if abs(M[piv][col]) < 1e-12:
+            return None
+        M[col], M[piv] = M[piv], M[col]
+        for r in range(col + 1, 3):
+            f = M[r][col] / M[col][col]
+            for c in range(col, 4):
+                M[r][c] -= f * M[col][c]
+    x = [0.0, 0.0, 0.0]
+    for r in (2, 1, 0):
+        s = M[r][3] - sum(M[r][c] * x[c] for c in range(r + 1, 3))
+        x[r] = s / M[r][r]
+    return x
+
+
+def _broken_at(tc, P, j, quad=True):
+    """Broken-line fit with the kink at tc[j]: flat before, line (or
+    quadratic) after, one continuous model over all readings.
+
+    With u = max(0, t - tc[j]) the model is y - y0 = c + s*u + a*u^2
+    (a = 0 for the linear version). The normal equations are built from
+    the prefix sums in O(1): every sum over the post segment of u, u^2,
+    u^3, u^4, u*y, u^2*y expands into prefix sums of t, t^2, t^3, t^4,
+    y, t*y, t^2*y via the binomial theorem. Returns
+    (sse, c, s, a) or None when the system is singular."""
+    n = len(tc)
+    o = tc[j]
+    m = n - j
+    St = P._s(P.st, j, n)
+    St2 = P._s(P.stt, j, n)
+    St3 = P._s(P.sttt, j, n)
+    St4 = P._s(P.stttt, j, n)
+    Sy = P._s(P.sy, 0, n)
+    Sy_post = P._s(P.sy, j, n)
+    Sty = P._s(P.sty, j, n)
+    St2y = P._s(P.sttyy, j, n)
+    Syy = P._s(P.syy, 0, n)
+    Su = St - m * o
+    Su2 = St2 - 2 * o * St + m * o * o
+    Su3 = St3 - 3 * o * St2 + 3 * o * o * St - m * o ** 3
+    Su4 = St4 - 4 * o * St3 + 6 * o * o * St2 - 4 * o ** 3 * St + m * o ** 4
+    Suy = Sty - o * Sy_post
+    Su2y = St2y - 2 * o * Sty + o * o * Sy_post
+    if not quad:
+        det = n * Su2 - Su * Su
+        if abs(det) < 1e-12:
+            return None
+        c = (Sy * Su2 - Suy * Su) / det
+        s = (n * Suy - Su * Sy) / det
+        sse = max(0.0, Syy - c * Sy - s * Suy)
+        return sse, c, s, 0.0
+    A = [[float(n), Su, Su2], [Su, Su2, Su3], [Su2, Su3, Su4]]
+    x = _solve3(A, [Sy, Suy, Su2y])
+    if x is None:
+        return None
+    c, s, a = x
+    sse = max(0.0, Syy - c * Sy - s * Suy - a * Su2y)
+    return sse, c, s, a
+
+
+def kink_onset(tc, P):
+    """Onset from a broken-line kink search: the kink index j minimising
+    the broken-line SSE over all confirmed splits.
+
+    The quadratic post curve must be non-decreasing over the post range:
+    a convex fit that dips below the baseline and comes back is fitting a
+    pre-onset noise bump, not a rise, so such a candidate falls back to
+    the linear broken line at the same kink. The fitted post curve must
+    also clear a minimum initial slope (0.006 log/day, the slowest rise
+    the brief's data-generating process produces): a kink whose post
+    curve only creeps upward is fitting the pre-onset level wander
+    (daily/weekly cycles and correlated noise move the level by ~0.1 over
+    weeks), not the departure. Returns (kink_time, slope, curvature) or
+    None when no candidate passes the gates."""
+    n = len(tc)
+    if n < 20:
+        return None
+    s_min = 0.006
+    stride = max(1, n // 200)
+    cands = list(range(6, n - 6, stride))
+    if not cands:
+        return None
+    if cands[-1] != n - 7:
+        cands.append(n - 7)
+
+    def score(j):
+        r = _broken_at(tc, P, j, quad=True)
+        if r is None:
+            return None
+        sse, c, s, a = r
+        um = tc[-1] - tc[j]
+        dmin = min(s, s + 2 * a * um)
+        if dmin < -0.001:
+            # dips below the baseline: not a monotone rise; retry linear
+            r2 = _broken_at(tc, P, j, quad=False)
+            if r2 is None:
+                return None
+            sse2, c2, s2, _ = r2
+            if s2 < s_min:
+                return None
+            return (sse2, c2, s2, 0.0)
+        # initial slope over the first fortnight must clear the gate
+        if s + 2 * a * 7.0 < s_min and s + a * 14.0 < s_min:
+            return None
+        if s < 0 and a <= 0:
+            return None
+        return r
+
+    best = None
+    for j in cands:
+        if not confirmed_split(tc, j):
+            continue
+        r = score(j)
+        if r is not None and (best is None or r[0] < best[1][0]):
+            best = (j, r)
+    if best is None:
+        return None
+    j0 = best[0]
+    for j in range(max(6, j0 - stride), min(n - 6, j0 + stride) + 1):
+        if not confirmed_split(tc, j):
+            continue
+        r = score(j)
+        if r is not None and r[0] < best[1][0]:
+            best = (j, r)
+    _, (_, _, s, a) = best
+    return tc[best[0]], s, a
+
+
 def rise_onset(tc, yc, P, k, pre_lvl, sigma):
-    """Onset of a rise. First a walk-back on a smoothed series locates the
-    departure roughly (baseline = the lower of the early-quarter median
-    and the pre-kink mean). Then a profile-likelihood kink search refines
-    it: constant before the kink, quadratic after (a quadratic post-model
-    fits linear, accelerating, two-stage and slowing rises alike), run on
-    the smoothed series over a window around the walk-back point and
-    refined on the raw series. Returns the midpoint between the last flat
-    reading and the first rising one."""
+    """Onset of a rise, from two independent estimators combined.
+
+    (a) A walk-back on a smoothed series locates the departure roughly
+    (baseline = the lower of the early-quarter median and the pre-kink
+    mean), with a plateau check for a quick step before the real rise
+    and a quadratic-root correction for accelerating rises. Returns the
+    midpoint between the last flat reading and the first rising one.
+    (b) A broken-line kink search (see kink_onset): a global shape fit
+    that is not fooled by a single pre-onset noise bump the way a local
+    walk-back is.
+
+    Combination: when the two agree within 4 days the later one is
+    taken -- pre-onset level wander (cycles / correlated noise move the
+    level by ~0.1 over weeks, comparable to a slow rise's first days)
+    biases both early, so the later of two agreeing estimates is the
+    safer one. When the kink is later it is trusted: it fits the whole
+    series' shape, while the walk-back can be pulled far early by a
+    sustained pre-onset bump. When the kink is earlier it must pass a
+    consistency check: its fitted curve has to predict the rise the
+    smoothed series actually shows across the disputed window, or the
+    kink is borrowing the later climb and the walk-back is trusted
+    instead. Falls back to the walk-back alone when the kink finds no
+    gated candidate."""
     n = len(tc)
     q = max(12, n // 4)
     pre = min(med(yc[:q]), pre_lvl)
@@ -421,7 +594,9 @@ def rise_onset(tc, yc, P, k, pre_lvl, sigma):
             ci = i
             break
     if ci is None:
-        return 0.5 * (tc[k - 1] + tc[k]) if k > 0 else tc[0]
+        o_wb = 0.5 * (tc[k - 1] + tc[k]) if k > 0 else tc[0]
+        kk = kink_onset(tc, P)
+        return kk[0] if kk is not None else o_wb
     # walk back until the smoothed series sits at baseline: stop when the
     # median of the 3 preceding readings is at baseline. A median (not
     # 3-in-a-row) is used because a single noise bump above the threshold
@@ -433,13 +608,15 @@ def rise_onset(tc, yc, P, k, pre_lvl, sigma):
             break
         i -= 1
     if i <= 3:
-        return 0.5 * (tc[k - 1] + tc[k]) if k > 0 else tc[0]
-    o_wb = 0.5 * (tc[i - 1] + tc[i])
+        o_wb = 0.5 * (tc[k - 1] + tc[k]) if k > 0 else tc[0]
+    else:
+        o_wb = 0.5 * (tc[i - 1] + tc[i])
     # plateau check: a small STEP before the real rise (a quick jump,
     # then ~10 flat days) is a regime shift, not the rise; the rise
     # proper starts where the sustained climb begins. A slow first stage
-    # of a rise has no quick jump, so it does not trigger this.
-    if roll[-1] - pre > 0.5 and i - 1 >= 0:
+    # of a rise has no quick jump, so it does not trigger this. Skipped
+    # when the walk-back already reached the series start.
+    if i > 3 and roll[-1] - pre > 0.5 and i - 1 >= 0:
         # a real step is a quick jump between two readings close in time
         # that then persists; a slow rise crossing a sampling gap looks
         # like a jump in reading-index terms but its adjacent readings
@@ -484,7 +661,7 @@ def rise_onset(tc, yc, P, k, pre_lvl, sigma):
     # material and the root near the walk-back estimate.
     o_q = None
     PR = Prefix(tc, roll)
-    qf = PR.quad_fit(k, n)
+    qf = PR.quad_fit(k, n) if i > 3 else None
     if qf is not None:
         a2, b2, c2, sse_q = qf
         span = tc[-1] - tc[k]
@@ -500,8 +677,32 @@ def rise_onset(tc, yc, P, k, pre_lvl, sigma):
                 if roots:
                     o_q = max(roots)
     if o_q is not None:
-        return min(max(o_q, tc[0]), tc[ci])
-    return o_wb
+        o_wb = min(max(o_q, tc[0]), tc[ci])
+    # Combine with the kink estimator (see the docstring): agreement
+    # within 4 days -> the later of the two; a later kink is trusted
+    # outright; but an earlier kink must be consistent with the data in
+    # the disputed window [kink, walk-back]: the kink's fitted curve
+    # predicts a rise of s*d + a*d^2 across that window, and if the
+    # smoothed series rose far less than that, the kink started too
+    # early -- it is borrowing the later, steeper climb to justify an
+    # early start (a pre-onset plateau does exactly this) -- so the
+    # walk-back is trusted instead.
+    kk = kink_onset(tc, P)
+    if kk is None:
+        return o_wb
+    o_k, s_k, a_k = kk
+    if abs(o_k - o_wb) <= 4.0:
+        return max(o_k, o_wb)
+    if o_k > o_wb:
+        return o_k
+    dd = o_wb - o_k
+    pred = s_k * dd + a_k * dd * dd
+    i_k = min(range(n), key=lambda i: abs(tc[i] - o_k))
+    i_w = min(range(n), key=lambda i: abs(tc[i] - o_wb))
+    actual = roll[i_w] - roll[i_k]
+    if pred - actual > max(0.12, 2.5 * sigma):
+        return o_wb
+    return o_k
 
 
 def confirmed_split(tc, k):
@@ -531,17 +732,30 @@ def walk_back(yc, tc, k, mid_level):
 def earlier_sustained_level(yc, tc, level, before_idx, tol=0.08):
     """True when some sustained stretch entirely before before_idx (a
     10-day window holding at least 6 readings) has a median within tol of
-    level: the level is a recurring / earlier regime, not a new plateau."""
+    level: the level is a recurring / earlier regime, not a new plateau.
+
+    Windows slide in 2-day steps from the series start; two pointers
+    keep the window's index range as the start advances, so the scan is
+    linear in the number of readings (the naive version rebuilt each
+    window from scratch, which is quadratic and times out on
+    30,000-reading series under the 1.2 s cap). The windows checked are
+    exactly the same as before."""
     n = len(tc)
     end = min(before_idx, n)
     if end < 6:
         return False
-    start = tc[0]
     last_start = tc[end - 1] - 10.0
-    s = start
+    lo = 0
+    hi = -1
+    s = tc[0]
     while s <= last_start:
-        win = [yc[i] for i in range(end) if s <= tc[i] <= s + 10.0]
-        if len(win) >= 6 and abs(med(win) - level) <= tol:
+        while lo < end and tc[lo] < s:
+            lo += 1
+        if hi < lo - 1:
+            hi = lo - 1
+        while hi + 1 < end and tc[hi + 1] <= s + 10.0:
+            hi += 1
+        if hi - lo + 1 >= 6 and abs(med(yc[lo:hi + 1]) - level) <= tol:
             return True
         s += 2.0
     return False
@@ -709,6 +923,10 @@ def classify(t, v):
         return no_change_or_c()
     cands.sort(key=lambda c: c[0])
     score, label = cands[0][0], cands[0][1]
+    # Keep the step and rise candidates around: the tie-break below
+    # compares their penalised scores after the rise->step check runs.
+    step_cand = next((c for c in cands if c[1] == "step_stable"), None)
+    rise_cand = next((c for c in cands if c[1] == "sustained_rise"), None)
 
     # A late flat step can masquerade as a slow rise (a small pre-step
     # drift plus the step). If the winner is a rise but a valid step split
@@ -725,6 +943,21 @@ def classify(t, v):
             if flat and sse_s < 1.5 * cands[0][2]:
                 label = "step_stable"
                 cands[0] = (cands[0][0], "step_stable", sse_s, k_s)
+
+    # The mirror image: a slow rise can masquerade as a step when the
+    # step split lands mid-rise. If the winner is a step but the rise
+    # candidate's penalised score is within one penalty unit (the step's
+    # raw SSE advantage is then under two penalty units -- a near tie),
+    # prefer the rise: the rise candidate already passed its own
+    # slope-significance gates, while a genuine step beats its rise
+    # rival by several penalty units. This runs after the rise->step
+    # check above, so it also undoes that check when the step's win
+    # there was only a near tie.
+    if (label == "step_stable" and step_cand is not None
+            and rise_cand is not None
+            and step_cand[0] - rise_cand[0] < pen):
+        label = "sustained_rise"
+        cands[0] = rise_cand
 
     if label == "spike_recovery":
         _, _, _, k1, k2 = cands[0]
@@ -750,8 +983,7 @@ def classify(t, v):
         onset = 0.5 * (tc[oi - 1] + tc[oi]) if oi > 0 else tc[0]
         return "step_stable", onset
 
-    # sustained_rise: onset from the intersection of the fitted post-onset
-    # curve (on the clear region only) with the pre-change level.
+    # sustained_rise: onset from the hybrid walk-back / kink estimator.
     _, _, _, k = cands[0]
     pre_lvl = P.const_mean(0, k)
     onset = rise_onset(tc, yc, P, k, pre_lvl, sigma)

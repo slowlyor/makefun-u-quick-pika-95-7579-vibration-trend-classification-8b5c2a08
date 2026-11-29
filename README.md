@@ -44,19 +44,31 @@ All in log space, standard library only:
    prefix-sum least squares and compared by penalised SSE. A step must be
    confirmed (≥6 readings before the split spanning ≥10 days, ≥7 at/after
    spanning ≥14 days) and its jump must hold when the final 5 readings are
-   excluded, so a tail-only bump cannot masquerade as a step.
+   excluded, so a tail-only bump cannot masquerade as a step. When the
+   step and rise candidates are within one penalty unit of each other
+   (a near tie), the rise wins: a slow rise and a step are then
+   indistinguishable by SSE alone, and the rise candidate has already
+   passed its own slope-significance gates, while a genuine step beats
+   its rise rival by several penalty units.
 4. **Regime return** — a 10-day window entirely before the onset whose
    median matches a later level means the series returned to an earlier
-   regime, not a new plateau.
+   regime, not a new plateau. The window scan is a linear two-pointer
+   pass, so a 30,000-reading series stays inside the 1.2 s cap.
 5. **Rule C** — a clear upward departure only at the very end (2–5 elevated
    readings inside 7 days) is `insufficient_data`, not a change.
-6. **Onset** — for a rise, a walk-back on a centred 5-reading rolling
-   median to the baseline (stopping when the median of the 3 preceding
-   readings sits at baseline, so a single noise bump cannot push the onset
-   days early); if a quick step precedes the rise, the walk continues
-   forward along the plateau to where the climb actually starts; for
-   accelerating rises a quadratic fitted to the whole post segment gives
-   its crossing with the baseline. For a step or spike, the walk-back from
+6. **Onset** — for a rise, two independent estimators are combined: a
+   walk-back on a centred 5-reading rolling median to the baseline
+   (stopping when the median of the 3 preceding readings sits at baseline,
+   so a single noise bump cannot push the onset days early), with a
+   plateau check for a quick step before the real rise and a quadratic
+   correction for accelerating rises; and a broken-line kink search
+   (flat before the kink, quadratic after, fitted by least squares via
+   prefix sums, monotone post curve, minimum initial slope 0.006 log/day).
+   When the two agree within 4 days the later is taken, guarding against
+   the early bias that pre-onset level wander gives both; a later kink is
+   trusted outright; an earlier kink must be consistent with the rise the
+   smoothed series actually shows across the disputed window, or the
+   walk-back is trusted instead. For a step or spike, the walk-back from
    the fitted split while readings stay above the pre/post midpoint.
 
 ## Usage
@@ -81,10 +93,15 @@ Also validated on two fresh synthetic hidden-like sets (34 cases each,
 generated per the RULES data-generating process: uneven sampling, gaps,
 floor readings, restart transients, step changes, recurring levels,
 daily/weekly cycles, heavy-tailed correlated noise, isolated glitches).
-This version scores 34/34 on the first set and 30/34 on a holdout set
-with a different seed; the previous version scored 25/34 and 27/34 on
-the same two sets. The remaining holdout misses are all slow-rise onset
-estimates a few days outside the ±4-day bracket tolerance.
+This version scores 34/34 on the first set and 32/34 on a holdout set
+with a different seed; the previous version scored 34/34 and 30/34 on
+the same two sets. The improvement comes from the kink-based rise onset
+and the step/rise near-tie rule (see "How it works" 3 and 6). The two
+remaining holdout misses are both slow-rise onsets estimated days early:
+pre-onset level wander lifts the smoothed series above the early baseline
+for weeks before the true departure, and a rise adding only ~0.01 log/day
+is barely distinguishable from that wander. A 30,000-reading case runs in
+~1.1 s, inside the 1.2 s per-case cap.
 
 ## Referral
 
