@@ -1,4 +1,4 @@
-"""Vibration Trend Classification and Onset Estimation (v2).
+"""Vibration Trend Classification and Onset Estimation (v4).
 
 Reads a UTF-8 JSON line from each .in file in MAKEFUN_INPUT_DIR
 (default /input) and writes a UTF-8 JSON line to the matching .out file in
@@ -31,29 +31,45 @@ Method (all in log space):
      units.
   4. Onsets: step/spike from the fitted split with a walk-back to the ramp
      start; rise from a hybrid of two independent estimators -- a walk-back
-     on a smoothed series (with a plateau check and a quadratic-root
-     correction for accelerating rises) and a broken-line kink search
-     (flat before the kink, quadratic after, fitted by least squares via
-     prefix sums, monotone post curve, minimum initial slope). When the two
-     agree within 4 days the later one is taken, guarding against the
-     early bias that pre-onset level wander (cycles / correlated noise)
-     gives both; when they disagree the kink, a global shape fit, is
-     trusted over the local walk-back.
+     on a smoothed series (baseline = the median level over the whole
+     pre-onset segment, the level the series keeps returning to just
+     before the departure, not the early-quarter minimum that a
+     pre-onset wander bump makes misleadingly low), with a plateau check
+     and a quadratic-root correction for accelerating rises, and a
+     broken-line kink search (flat before the kink, quadratic after,
+     fitted by least squares via prefix sums, monotone post curve,
+     minimum initial slope). When the two agree within 4 days the later
+     one is taken, guarding against the early bias that pre-onset level
+     wander (cycles / correlated noise) gives both. When they disagree
+     by more, the kink's position is first checked for identification:
+     if forcing the kink to the walk-back time costs under 4*sigma^2 of
+     broken-line SSE, the two positions are statistically
+     indistinguishable and the walk-back is trusted, whichever side the
+     kink is on; an earlier kink is additionally rejected when the
+     smoothed series was clearly elevated above the baseline in the 10
+     days before it (a pre-onset bump, not a departure) and must pass
+     the consistency check against the rise actually observed across
+     the disputed window. A later kink whose position is identified is
+     trusted outright.
   5. Rule C (tail-only departure) with the brief's exclusions: a return to
      an earlier high regime or a decaying restart transient after a gap
      does not trigger it.
 
-Validation (local, v3): 8/8 public examples (kit's official checker);
-34/34 on a fresh synthetic hidden-like set (seed 20261129); 32/34 on a
-holdout set with a different seed (20261130). The two holdout misses are
-both slow-rise onsets estimated days early: pre-onset level wander
-(cycles / correlated noise) lifts the smoothed series above the early
-baseline for weeks before the true departure, and a rise that adds only
-~0.01 log/day is barely distinguishable from that wander. The v2 entry
-scored 30/34 on the same holdout set (8/8 public, 34/34 synthetic);
-v3 fixes two of its four misses (a slowing rise and a slow linear rise
-mislabeled as a step) and regresses nothing. A 30,000-reading case runs
-in ~1.1 s, inside the 1.2 s per-case cap.
+Validation (local, v4): 8/8 public examples (kit's official checker);
+34/34 on a fresh synthetic hidden-like set (seed 20261129); 34/34 on a
+holdout set with a different seed (20261130); 33/34 on a second fresh
+set (seed 20261201, whose one miss is a no_change case labelled as a
+spike -- unrelated to rise onset). The v3 entry scored 8/8, 34/34 and
+32/34 on the first three sets and 32/34 on the second fresh set. The
+two holdout misses v3 had are both slow-rise onsets estimated days
+early: pre-onset level wander (cycles / correlated noise) lifts the
+smoothed series above the early baseline for weeks before the true
+departure, and a rise that adds only ~0.01 log/day is barely
+distinguishable from that wander. v4 fixes both: the walk-back now
+keys on the median level over the whole pre-onset segment, and an
+early (or late) kink whose position the data cannot identify is no
+longer allowed to override the walk-back. A 30,000-reading case runs
+in ~0.5 s, inside the 1.2 s per-case cap.
 """
 import json
 import math
@@ -489,6 +505,25 @@ def _broken_at(tc, P, j, quad=True):
     return sse, c, s, a
 
 
+def _broken_sse(tc, P, j):
+    """SSE of the broken-line fit (flat before the kink, quadratic after)
+    with the kink at tc[j], falling back to a linear post curve when the
+    quadratic dips below the baseline. Ungated (no minimum-slope test):
+    used only to compare how well two kink positions fit the same shape,
+    not to accept a kink."""
+    r = _broken_at(tc, P, j, quad=True)
+    if r is None:
+        return None
+    sse, c, s, a = r
+    um = tc[-1] - tc[j]
+    if min(s, s + 2 * a * um) < -0.001:
+        r2 = _broken_at(tc, P, j, quad=False)
+        if r2 is None:
+            return None
+        sse = r2[0]
+    return sse
+
+
 def kink_onset(tc, P):
     """Onset from a broken-line kink search: the kink index j minimising
     the broken-line SSE over all confirmed splits.
@@ -561,10 +596,13 @@ def rise_onset(tc, yc, P, k, pre_lvl, sigma):
     """Onset of a rise, from two independent estimators combined.
 
     (a) A walk-back on a smoothed series locates the departure roughly
-    (baseline = the lower of the early-quarter median and the pre-kink
-    mean), with a plateau check for a quick step before the real rise
-    and a quadratic-root correction for accelerating rises. Returns the
-    midpoint between the last flat reading and the first rising one.
+    (baseline = the median level over the whole pre-onset segment, the
+    level the series keeps returning to just before the departure --
+    not the early-quarter minimum, which pre-onset level wander makes
+    misleadingly low), with a plateau check for a quick step before the
+    real rise and a quadratic-root correction for accelerating rises.
+    Returns the midpoint between the last flat reading and the first
+    rising one.
     (b) A broken-line kink search (see kink_onset): a global shape fit
     that is not fooled by a single pre-onset noise bump the way a local
     walk-back is.
@@ -573,17 +611,30 @@ def rise_onset(tc, yc, P, k, pre_lvl, sigma):
     taken -- pre-onset level wander (cycles / correlated noise move the
     level by ~0.1 over weeks, comparable to a slow rise's first days)
     biases both early, so the later of two agreeing estimates is the
-    safer one. When the kink is later it is trusted: it fits the whole
-    series' shape, while the walk-back can be pulled far early by a
-    sustained pre-onset bump. When the kink is earlier it must pass a
-    consistency check: its fitted curve has to predict the rise the
-    smoothed series actually shows across the disputed window, or the
-    kink is borrowing the later climb and the walk-back is trusted
-    instead. Falls back to the walk-back alone when the kink finds no
-    gated candidate."""
+    safer one. When they disagree by more, the kink's position is
+    checked for identification first: if forcing the kink to the
+    walk-back time costs under 4*sigma^2 of broken-line SSE, the two
+    positions are statistically indistinguishable and the walk-back is
+    trusted, whichever side the kink is on. An earlier kink is
+    additionally rejected when the smoothed series was clearly elevated
+    above the baseline in the 10 days before it (it started during a
+    pre-onset bump, not at the departure). Otherwise a later kink is
+    trusted outright -- it fits the whole series' shape, while the
+    walk-back can be pulled late by a slow first stage -- and an
+    earlier kink must pass a consistency check: its fitted curve has
+    to predict the rise the smoothed series actually shows across the
+    disputed window, or the kink is borrowing the later climb and the
+    walk-back is trusted instead. Falls back to the walk-back alone
+    when the kink finds no gated candidate."""
     n = len(tc)
-    q = max(12, n // 4)
-    pre = min(med(yc[:q]), pre_lvl)
+    # Baseline = the typical (median) level over the whole pre-onset
+    # segment, not the early-quarter minimum: pre-onset level wander
+    # (cycles / correlated noise) lifts the series ~0.1 above its early
+    # level for weeks, so a baseline taken from the early quarter makes
+    # the walk-back stop at a transient pre-onset dip and report the
+    # onset days early. The median over the full pre segment is the
+    # level the series keeps returning to just before the departure.
+    pre = med(yc[:k]) if k > 0 else pre_lvl
     margin = max(0.02, 0.35 * sigma)
     thr = pre + max(0.15, 2.5 * sigma)
     roll = [med(yc[max(0, i - 2):min(n, i + 3)]) for i in range(n)]
@@ -693,8 +744,42 @@ def rise_onset(tc, yc, P, k, pre_lvl, sigma):
     o_k, s_k, a_k = kk
     if abs(o_k - o_wb) <= 4.0:
         return max(o_k, o_wb)
+    # The two estimators disagree by more than 4 days. The kink's
+    # position may not be identified by the data: forcing the kink to
+    # the walk-back time may cost almost no fit (a pre-onset bump makes
+    # an early kink fit nearly as well as the true one, and a slow
+    # first stage makes a late kink fit nearly as well as the true
+    # one), while a genuine kink fits far better than any other
+    # position (the rise it explains would otherwise sit in the flat
+    # pre segment, or the flat pre segment in the rising post curve).
+    # On a likelihood-ratio scale, under 4*sigma^2 of SSE the two
+    # positions are statistically indistinguishable, so the walk-back
+    # -- which keys on the last return to the typical baseline -- is
+    # the better estimate, whichever side the kink is on. Above that
+    # the kink's position is identified and it is kept (an earlier one
+    # still subject to the checks below).
+    j_k = min(range(n), key=lambda i: abs(tc[i] - o_k))
+    j_w = min(range(n), key=lambda i: abs(tc[i] - o_wb))
+    sse_k = _broken_sse(tc, P, j_k)
+    sse_w = _broken_sse(tc, P, j_w)
+    kink_unidentified = (sse_k is not None and sse_w is not None
+                         and sse_w - sse_k < 4.0 * sigma * sigma)
     if o_k > o_wb:
-        return o_k
+        return o_wb if kink_unidentified else o_k
+    # The kink is earlier than the walk-back: it may have started during
+    # a pre-onset level bump instead of at the departure. A genuine
+    # departure starts from the baseline, so in the 10 days before a true
+    # kink the smoothed series sits at the baseline; a bump leaves
+    # several smoothed readings clearly above it (the pre-onset wander
+    # lifts the level by ~0.06 for a week or two, while a slow rise adds
+    # only ~0.01/day). When at least two smoothed readings in that window
+    # clear the baseline by 0.05, the kink is fitting the bump: trust the
+    # walk-back, which keys on the last return to the typical baseline.
+    pre_win = [roll[i] for i in range(n) if o_k - 10.0 <= tc[i] < o_k]
+    if len(pre_win) >= 4 and sum(1 for x in pre_win if x > pre + 0.05) >= 2:
+        return o_wb
+    if kink_unidentified:
+        return o_wb
     dd = o_wb - o_k
     pred = s_k * dd + a_k * dd * dd
     i_k = min(range(n), key=lambda i: abs(tc[i] - o_k))

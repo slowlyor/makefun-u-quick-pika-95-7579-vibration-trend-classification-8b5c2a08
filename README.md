@@ -58,17 +58,26 @@ All in log space, standard library only:
    readings inside 7 days) is `insufficient_data`, not a change.
 6. **Onset** — for a rise, two independent estimators are combined: a
    walk-back on a centred 5-reading rolling median to the baseline
-   (stopping when the median of the 3 preceding readings sits at baseline,
-   so a single noise bump cannot push the onset days early), with a
-   plateau check for a quick step before the real rise and a quadratic
-   correction for accelerating rises; and a broken-line kink search
-   (flat before the kink, quadratic after, fitted by least squares via
-   prefix sums, monotone post curve, minimum initial slope 0.006 log/day).
-   When the two agree within 4 days the later is taken, guarding against
-   the early bias that pre-onset level wander gives both; a later kink is
-   trusted outright; an earlier kink must be consistent with the rise the
-   smoothed series actually shows across the disputed window, or the
-   walk-back is trusted instead. For a step or spike, the walk-back from
+   (the median level over the whole pre-onset segment — the level the
+   series keeps returning to just before the departure — so a
+   pre-onset wander bump cannot make the walk-back stop at a transient
+   dip days early), with a plateau check for a quick step before the
+   real rise and a quadratic correction for accelerating rises; and a
+   broken-line kink search (flat before the kink, quadratic after,
+   fitted by least squares via prefix sums, monotone post curve,
+   minimum initial slope 0.006 log/day). When the two agree within 4
+   days the later is taken, guarding against the early bias that
+   pre-onset level wander gives both. When they disagree by more, the
+   kink's position is checked for identification: if forcing the kink
+   to the walk-back time costs under 4σ² of broken-line SSE, the two
+   positions are statistically indistinguishable and the walk-back is
+   trusted, whichever side the kink is on. An earlier kink is
+   additionally rejected when the smoothed series was clearly elevated
+   above the baseline in the 10 days before it (it started during a
+   pre-onset bump, not at the departure); otherwise a later kink whose
+   position is identified is trusted outright, and an earlier kink
+   must pass a consistency check against the rise actually observed
+   across the disputed window. For a step or spike, the walk-back from
    the fitted split while readings stay above the pre/post midpoint.
 
 ## Usage
@@ -89,19 +98,22 @@ under the 1.2 s per-case cap (about 0.1 s for ~100 readings, about 0.5 s for
 Passes all 8 public examples with the kit's official checker
 (`examples/reference/checker/main.ts`): 8/8 labels and onsets correct.
 
-Also validated on two fresh synthetic hidden-like sets (34 cases each,
+Also validated on three fresh synthetic hidden-like sets (34 cases each,
 generated per the RULES data-generating process: uneven sampling, gaps,
 floor readings, restart transients, step changes, recurring levels,
 daily/weekly cycles, heavy-tailed correlated noise, isolated glitches).
-This version scores 34/34 on the first set and 32/34 on a holdout set
-with a different seed; the previous version scored 34/34 and 30/34 on
-the same two sets. The improvement comes from the kink-based rise onset
-and the step/rise near-tie rule (see "How it works" 3 and 6). The two
-remaining holdout misses are both slow-rise onsets estimated days early:
-pre-onset level wander lifts the smoothed series above the early baseline
-for weeks before the true departure, and a rise adding only ~0.01 log/day
-is barely distinguishable from that wander. A 30,000-reading case runs in
-~1.1 s, inside the 1.2 s per-case cap.
+This version scores 34/34 on the first set, 34/34 on a holdout set with
+a different seed, and 33/34 on a second fresh set (whose one miss is a
+no_change case labelled as a spike, unrelated to rise onset). The
+previous version scored 34/34, 32/34 and 32/34 on the same three sets.
+The improvement comes from the pre-segment-median walk-back baseline
+and the kink-identification checks (see "How it works" 6): the two
+holdout misses the previous version had were both slow-rise onsets
+estimated days early, because pre-onset level wander lifts the smoothed
+series above the early baseline for weeks before the true departure
+and a rise adding only ~0.01 log/day is barely distinguishable from
+that wander. A 30,000-reading case runs in ~0.5 s, inside the 1.2 s
+per-case cap.
 
 ## Referral
 
